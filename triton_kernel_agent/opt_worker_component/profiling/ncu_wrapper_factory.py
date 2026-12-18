@@ -84,6 +84,9 @@ class NCUWrapperFactory:
         if not problem_file.exists():
             raise FileNotFoundError(f"Problem file not found: {problem_file}")
 
+        kernel_file = kernel_file.resolve()
+        problem_file = problem_file.resolve()
+
         # Ensure output directory exists
         if not output_dir.exists():
             output_dir.mkdir(parents=True, exist_ok=True)

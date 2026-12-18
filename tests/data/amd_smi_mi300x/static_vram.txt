@@ -1,0 +1,15 @@
+GPU: 0
+    VRAM:
+        TYPE: HBM
+        VENDOR: SAMSUNG
+        SIZE: 196592 MB
+        BIT_WIDTH: 8192
+        MAX_BANDWIDTH: 5325 GB/s
+
+GPU: 1
+    VRAM:
+        TYPE: HBM
+        VENDOR: SAMSUNG
+        SIZE: 196592 MB
+        BIT_WIDTH: 8192
+        MAX_BANDWIDTH: 5325 GB/s

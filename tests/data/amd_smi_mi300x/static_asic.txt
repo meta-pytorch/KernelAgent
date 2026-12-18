@@ -1,0 +1,35 @@
+GPU: 0
+    ASIC:
+        MARKET_NAME: AMD Instinct MI300X HF
+        VENDOR_ID: 0x1002
+        VENDOR_NAME: Advanced Micro Devices Inc. [AMD/ATI]
+        SUBVENDOR_ID: 0x1002
+        DEVICE_ID: 0x74a9
+        SUBSYSTEM_ID: 0x74a9
+        REV_ID: 0x00
+        CHIP_REV_ID: 0x01
+        EXTERNAL_REV_ID: 0x47
+        ASIC_SERIAL: 0x0000000000000000
+        OAM_ID: 2
+        PHYSICAL_ACC_ID: N/A
+        NUM_COMPUTE_UNITS: 304
+        TARGET_GRAPHICS_VERSION: gfx942
+        FLAGS: 16
+
+GPU: 1
+    ASIC:
+        MARKET_NAME: AMD Instinct MI300X HF
+        VENDOR_ID: 0x1002
+        VENDOR_NAME: Advanced Micro Devices Inc. [AMD/ATI]
+        SUBVENDOR_ID: 0x1002
+        DEVICE_ID: 0x74a9
+        SUBSYSTEM_ID: 0x74a9
+        REV_ID: 0x00
+        CHIP_REV_ID: 0x01
+        EXTERNAL_REV_ID: 0x47
+        ASIC_SERIAL: 0x0000000000000000
+        OAM_ID: 1
+        PHYSICAL_ACC_ID: N/A
+        NUM_COMPUTE_UNITS: 304
+        TARGET_GRAPHICS_VERSION: gfx942
+        FLAGS: 16

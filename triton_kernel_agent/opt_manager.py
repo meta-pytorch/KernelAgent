@@ -35,7 +35,10 @@ Example:
 
 import logging
 import multiprocessing as mp
+import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -46,61 +49,317 @@ from triton_kernel_agent.opt_worker_component.searching.history.models import (
     ProgramEntry,
     ProgramMetrics,
 )
-from triton_kernel_agent.opt_worker_component.searching.strategy.strategy import (
-    SearchStrategy,
-)
 from triton_kernel_agent.opt_worker_component.searching.strategy.beam_search import (
     BeamSearchStrategy,
 )
 from triton_kernel_agent.opt_worker_component.searching.strategy.greedy import (
     GreedyStrategy,
 )
+from triton_kernel_agent.opt_worker_component.searching.strategy.strategy import (
+    SearchStrategy,
+)
 from utils.config_injectable import config_injectable
+
+logger = logging.getLogger(__name__)
 
 # Manager-level component keys resolved by the registry
 _MANAGER_LEVEL_KEYS = {"verifier", "benchmarker", "worker_runner"}
 
 
-def _detect_gpus() -> list[int]:
-    """Return physical GPU ids visible to this process.
+def _specs_for_baseline(gpu_name: str | None, *, rocm: bool) -> dict[str, Any] | None:
+    """Peak-bandwidth specs for the manager's baseline roofline.
 
-    Crucially this MUST NOT initialize the CUDA context in the manager
-    process — workers are spawned via ``mp.Process`` (fork on Linux), and
-    if the manager has already touched ``torch.cuda`` the children inherit
-    that locked-in device list and ignore any post-fork
-    ``CUDA_VISIBLE_DEVICES`` override.  We use ``nvidia-smi`` subprocess
-    detection instead.
-
-    Order of resolution:
-      1. ``CUDA_VISIBLE_DEVICES`` env (respect user restriction).
-      2. ``nvidia-smi --query-gpu=index --format=csv,noheader``.
-      3. Fallback to ``[0]`` (single GPU).
+    ROCm uses the specs provider so a missing name is detected from the PCI
+    device id. An exact ``get_gpu_specs`` lookup is used for the NVIDIA path.
     """
-    import os
+    if rocm:
+        from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+        return ROCmAcceleratorSpecsProvider().get_specs(gpu_name)
+    if not gpu_name:
+        return None
+    from kernel_perf_agent.kernel_opt.diagnose_prompt.gpu_specs import get_gpu_specs
+
+    return get_gpu_specs(gpu_name)
+
+
+def _query_smi(argv: list[str]) -> str | None:
+    """Run a GPU listing tool. Return stdout, or None when it is unavailable."""
     import subprocess
 
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd:
-        try:
-            ids = [int(x.strip()) for x in cvd.split(",") if x.strip()]
-            if ids:
-                return ids
-        except ValueError:
-            pass
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            argv,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
         )
-        if out.returncode == 0:
-            ids = [int(x.strip()) for x in out.stdout.splitlines() if x.strip()]
-            if ids:
-                return ids
-    except Exception:
-        pass
-    return [0]
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout
+
+
+def _parse_nvidia_smi_gpu_ids(text: str) -> list[int]:
+    """GPU indexes from ``nvidia-smi --query-gpu=index``."""
+    ids: list[int] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ids.append(int(line))
+        except ValueError:
+            continue
+    return ids
+
+
+def _uses_rocm_gpu_list(platform: dict[str, str] | str | None) -> bool:
+    """True when the caller asked for a ROCm platform."""
+    if platform == "rocm":
+        return True
+    if isinstance(platform, dict):
+        if platform.get("worker_runner") == "rocm":
+            return True
+        return bool(platform) and all(value == "rocm" for value in platform.values())
+    return False
+
+
+def _uses_nvidia_gpu_list(platform: dict[str, str] | str | None) -> bool:
+    """True when the caller asked for an NVIDIA platform."""
+    if platform == "nvidia":
+        return True
+    if isinstance(platform, dict):
+        if platform.get("worker_runner") == "nvidia":
+            return True
+        return bool(platform) and all(value == "nvidia" for value in platform.values())
+    return False
+
+
+def _amd_smi_hip_ids() -> list[int] | None:
+    """HIP ids from ``amd-smi``. None when the binary cannot be found."""
+    from triton_kernel_agent.platform.rocm import (
+        _find_amd_smi,
+        _parse_amd_smi_gpu_ids,
+    )
+
+    amd_smi = _find_amd_smi()
+    if not amd_smi:
+        return None
+    for args in (["list", "-e"], ["list"]):
+        listed = _query_smi([amd_smi, *args])
+        if not listed:
+            continue
+        hip_ids = _parse_amd_smi_gpu_ids(listed)
+        if hip_ids:
+            return hip_ids
+    return []
+
+
+def _filter_supported_rocm_ids(ids: list[int]) -> list[int]:
+    """Drop AMD HIP ids whose device id has no spec row, with a warning."""
+    if not ids:
+        return ids
+    from triton_kernel_agent.platform.rocm import (
+        _amd_smi_cu_count,
+        _amd_smi_device_id,
+        _amd_smi_revision,
+        _find_amd_smi,
+        _sku_for_chip,
+    )
+
+    amd_smi = _find_amd_smi()
+    if not amd_smi:
+        return ids
+    asic = _query_smi([amd_smi, "static", "--asic"])
+    if not asic:
+        return ids
+    listed = _query_smi([amd_smi, "list", "-e"]) or _query_smi([amd_smi, "list"]) or ""
+    supported: list[int] = []
+    for hip_id in ids:
+        chip = _amd_smi_device_id(listed, asic, hip_id)
+        if chip is None:
+            supported.append(hip_id)
+            continue
+        revision = _amd_smi_revision(listed, asic, hip_id)
+        if (
+            _sku_for_chip(chip, _amd_smi_cu_count(listed, asic, hip_id), revision)
+            is None
+        ):
+            shown = f"0x{chip:04x}"
+            if revision is not None:
+                shown += f" revision 0x{revision:02x}"
+            logger.warning(
+                "Skipping AMD GPU %d (device id %s): no spec row in "
+                "gpu_specs_database.py",
+                hip_id,
+                shown,
+            )
+            continue
+        supported.append(hip_id)
+    return supported
+
+
+def _cuda_visible_ids() -> list[int] | None:
+    """Indexes from ``CUDA_VISIBLE_DEVICES``.
+
+    ``None`` means the variable is unset or not an integer list. An empty
+    value is an empty list and disables NVIDIA.
+    """
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is None:
+        return None
+    if not cvd.strip():
+        return []
+    try:
+        return [int(x.strip()) for x in cvd.split(",") if x.strip()]
+    except ValueError:
+        return None
+
+
+def _nvidia_smi_ids() -> list[int]:
+    """Indexes printed by ``nvidia-smi``, or nothing when that command fails."""
+    nvidia = _query_smi(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"])
+    if not nvidia:
+        return []
+    return _parse_nvidia_smi_gpu_ids(nvidia)
+
+
+def _nvidia_gpu_ids() -> tuple[list[int], bool]:
+    """Return ``(indexes, listed_by_nvidia_smi)``.
+
+    An empty ``CUDA_VISIBLE_DEVICES`` disables NVIDIA and does not call
+    ``nvidia-smi``. A non-empty integer list is the device list and does
+    not call ``nvidia-smi``, so a missing or slow binary cannot drop it
+    or stall detection. ``listed_by_nvidia_smi`` is False in both of
+    those cases. When the variable is unset or not an integer list, the
+    indexes come from ``nvidia-smi`` and the flag is True only when that
+    command printed indexes.
+    """
+    visible = _cuda_visible_ids()
+    if visible is not None and not visible:
+        return [], False
+    if visible:
+        return visible, False
+    listed = _nvidia_smi_ids()
+    return listed, bool(listed)
+
+
+def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
+    """Return ``("nvidia"|"rocm", gpu ids)`` for this process.
+
+    Crucially this MUST NOT initialize the CUDA context in the manager
+    process — workers are spawned via ``mp.Process`` (fork on Linux), and
+    if the manager has already touched ``torch.cuda`` the children inherit
+    that locked-in device list and ignore any post-fork visibility change.
+    Listing goes through subprocess tools instead of ``torch.cuda``.
+
+    A run uses NVIDIA or AMD, not both. NVIDIA is the default when no
+    platform was requested. AMD is used when no NVIDIA GPU is listed, or
+    when the ROCm masks leave an amd-smi HIP id. A requested ROCm platform
+    reads that HIP list even when both masks are unset, and a mask only
+    restricts the list. A ROCm mask that leaves none selects ROCm with an
+    empty list and does not use NVIDIA.
+    An empty visibility variable disables that vendor and may be combined
+    with the other vendor.
+
+    A non-empty integer ``CUDA_VISIBLE_DEVICES`` is the NVIDIA list when
+    ``nvidia-smi`` lists GPUs. When ``nvidia-smi`` lists none and no ROCm
+    mask is set, it is a HIP mask over the amd-smi list. A ROCm mask with
+    no AMD GPU listed by amd-smi is ignored with a warning. A non-empty
+    ``CUDA_VISIBLE_DEVICES`` with a non-empty ROCm mask is an error only
+    when amd-smi lists an AMD GPU. Nothing listed is an empty result, and
+    the manager stops.
+    """
+    cuda_names = bool(os.environ.get("CUDA_VISIBLE_DEVICES"))
+    rocm_names = bool(os.environ.get("HIP_VISIBLE_DEVICES")) or bool(
+        os.environ.get("ROCR_VISIBLE_DEVICES")
+    )
+
+    nvidia_ids, nvidia_listed = _nvidia_gpu_ids()
+    # nvidia-smi itself listed GPUs. Do not ask amd-smi, unless the caller
+    # asked for ROCm: that request reads the HIP list even with no mask.
+    if requested != "rocm" and nvidia_listed and not rocm_names:
+        return "nvidia", nvidia_ids
+    hip_ids = _amd_smi_hip_ids() or []
+    if rocm_names and not hip_ids:
+        for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+            value = os.environ.get(name)
+            if value:
+                logger.warning(
+                    "%s=%s is ignored: amd-smi lists no AMD GPU", name, value
+                )
+        rocm_names = False
+    elif rocm_names and cuda_names:
+        raise RuntimeError(
+            "CUDA_VISIBLE_DEVICES conflicts with HIP_VISIBLE_DEVICES"
+            " or ROCR_VISIBLE_DEVICES"
+        )
+
+    if hip_ids:
+        from triton_kernel_agent.platform.rocm import visible_hip_ids
+
+        cuda_ids = None if rocm_names else _cuda_visible_ids()
+        # nvidia-smi listed GPUs, so CUDA_VISIBLE_DEVICES is the NVIDIA list.
+        # A requested ROCm platform ignores it. This query runs only when
+        # amd-smi listed an AMD GPU.
+        if cuda_ids is not None and _nvidia_smi_ids():
+            if requested != "rocm" and nvidia_ids:
+                return "nvidia", nvidia_ids
+            cuda_ids = None
+        ids = _filter_supported_rocm_ids(visible_hip_ids(hip_ids, cuda_mask=cuda_ids))
+        # A ROCm mask that selects nothing is the user's choice of ROCm. Do
+        # not fall back to NVIDIA.
+        if ids or cuda_ids is not None or rocm_names:
+            return "rocm", ids
+    if nvidia_ids:
+        return "nvidia", nvidia_ids
+    if rocm_names or requested == "rocm":
+        return "rocm", []
+    return "nvidia", []
+
+
+def _requested_platform_error(requested: str, vendor: str, ids: list[int]) -> str:
+    """Error for an explicit platform that did not get its own devices."""
+    if not ids:
+        return f"{requested} platform was requested but no devices are visible"
+    selected = "NVIDIA" if vendor == "nvidia" else "ROCm"
+    return f"{requested} platform was requested but {selected} devices were selected"
+
+
+def _check_requested_platform(
+    platform: dict[str, str] | str | None, vendor: str, detected: list[int]
+) -> None:
+    """Stop when an explicit NVIDIA or ROCm platform did not get that vendor."""
+    if _uses_rocm_gpu_list(platform) and (vendor != "rocm" or not detected):
+        raise RuntimeError(_requested_platform_error("ROCm", vendor, detected))
+    if _uses_nvidia_gpu_list(platform) and (vendor != "nvidia" or not detected):
+        raise RuntimeError(_requested_platform_error("NVIDIA", vendor, detected))
+
+
+_TARGET_FOR_VENDOR = {"rocm": "rocm", "nvidia": "cuda"}
+
+
+def _check_config_matches_vendor(vendor: str, worker_kwargs: dict[str, Any]) -> None:
+    """Stop when the config names a different vendor than the detected GPUs."""
+    target = worker_kwargs.get("target_platform")
+    gpu_name = str(worker_kwargs.get("gpu_name") or "")
+    wrong_name = (vendor == "rocm" and gpu_name.startswith("NVIDIA")) or (
+        vendor == "nvidia" and gpu_name.startswith("AMD")
+    )
+    if (target and target != _TARGET_FOR_VENDOR[vendor]) or wrong_name:
+        raise RuntimeError(
+            f"Detected {vendor} GPUs, but the config sets target_platform="
+            f"{target!r} and gpu_name={gpu_name!r}. Use a config for {vendor} "
+            "(for AMD: --strategy amd)."
+        )
+
+
+def _detect_gpus() -> list[int]:
+    """GPU ids from :func:`_select_gpus`."""
+    return _select_gpus()[1]
 
 
 @config_injectable
@@ -149,6 +408,12 @@ class OptimizationManager:
                 - ``None`` — use ``"nvidia"`` for all components (default)
                 - a string like ``"nvidia"`` — shorthand for all components
                 - a dict like ``{"verifier": "nvidia", ...}`` — per-component
+              When ``gpu_ids`` is omitted, the visibility rules choose the
+              vendor and every component uses that vendor. With ``gpu_ids``
+              the vendor is still detected, and a config that names another
+              vendor raises when GPUs are listed. A requested ROCm
+              platform is not replaced with NVIDIA, and a requested NVIDIA
+              platform is not replaced with ROCm; either mismatch raises.
             **worker_kwargs: Additional kwargs passed to OptimizationWorker
         """
         self.max_rounds = max_rounds
@@ -210,7 +475,40 @@ class OptimizationManager:
         # parallel; workers on the same GPU serialize.  This is the
         # "collapsed" multi-GPU design: a single shared object per GPU
         # acts as both ``benchmark_lock`` and ``profiling_semaphore``.
-        self.gpu_ids: list[int] = list(gpu_ids) if gpu_ids else _detect_gpus()
+        requested = "rocm" if _uses_rocm_gpu_list(platform) else None
+        if platform == "noop":
+            # A dry run does not need a listed GPU. gpu 0 only names the lock.
+            self.gpu_ids = list(gpu_ids) if gpu_ids else [0]
+        else:
+            # The visibility rules choose the vendor. A requested ROCm
+            # platform reads the HIP ids, and the mask restricts that list.
+            # Caller ids replace the detected list but the vendor is still
+            # detected, and without listed GPUs there is nothing to check.
+            # An explicit platform or component dict is kept. The detected
+            # vendor replaces the platform only when the caller omitted it.
+            vendor, detected = _select_gpus(requested)
+            if detected or not gpu_ids:
+                _check_requested_platform(platform, vendor, detected)
+            if detected:
+                _check_config_matches_vendor(vendor, self.worker_kwargs)
+                if platform is None:
+                    platform = vendor
+            self.gpu_ids = list(gpu_ids) if gpu_ids else detected
+        if not self.gpu_ids:
+            raise RuntimeError("no GPU visible")
+        # An explicit string or component dict stays as the caller passed it.
+        # The worker still needs target_platform for the timeout and the
+        # kernel guidance. Do not overwrite a value the caller set.
+        if "target_platform" not in self.worker_kwargs:
+            if platform == "rocm" or _uses_rocm_gpu_list(platform):
+                self.worker_kwargs["target_platform"] = "rocm"
+            elif platform == "nvidia" or _uses_nvidia_gpu_list(platform):
+                self.worker_kwargs["target_platform"] = "cuda"
+        # The manager verifies and profiles in this process. Drop a caller
+        # CUDA mask only for that work, then put the variable back.
+        self._hide_caller_cuda_mask = platform == "rocm" or _uses_rocm_gpu_list(
+            platform
+        )
         self.gpu_locks: dict[int, Any] = {g: mp.Lock() for g in self.gpu_ids}
 
         # Manager-level GPU work (initial-kernel verify, PyTorch baselines,
@@ -306,17 +604,25 @@ class OptimizationManager:
             impl_name = config.get(key)
             if impl_name and registry.has(key, impl_name):
                 try:
+                    baseline_kwargs: dict[str, Any] = {
+                        "logger": self.logger,
+                        "log_dir": self.log_dir,
+                        "artifacts_dir": self.log_dir / "baseline_profiles",
+                        "profiling_semaphore": self.profiling_semaphore,
+                    }
+                    if self.worker_kwargs.get("ncu_bin_path"):
+                        baseline_kwargs["ncu_bin_path"] = self.worker_kwargs[
+                            "ncu_bin_path"
+                        ]
+                    # Same bag the workers unpack, so a YAML rocprof_bin_path
+                    # applies to the cached baseline profile too.
+                    baseline_kwargs.update(
+                        self.worker_kwargs.get("platform_kwargs") or {}
+                    )
                     setattr(
                         self,
                         setter_attr,
-                        registry.create(
-                            key,
-                            impl_name,
-                            logger=self.logger,
-                            log_dir=self.log_dir,
-                            artifacts_dir=self.log_dir / "baseline_profiles",
-                            profiling_semaphore=self.profiling_semaphore,
-                        ),
+                        registry.create(key, impl_name, **baseline_kwargs),
                     )
                 except Exception as e:
                     self.logger.warning(
@@ -541,9 +847,29 @@ class OptimizationManager:
     # Thin delegates to platform components
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _without_caller_cuda_mask(self) -> Iterator[None]:
+        """Hide ``CUDA_VISIBLE_DEVICES`` while this process uses a ROCm GPU.
+
+        Workers pin their own environment. Restoring the variable here leaves
+        the process that constructed the manager unchanged after the call.
+        """
+        import os
+
+        if not self._hide_caller_cuda_mask:
+            yield
+            return
+        saved = os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        try:
+            yield
+        finally:
+            if saved is not None:
+                os.environ["CUDA_VISIBLE_DEVICES"] = saved
+
     def _benchmark_pytorch_baseline(self, problem_file: Path) -> float:
         """Benchmark the eager reference implementation."""
-        return self.benchmarker.benchmark_reference(problem_file)
+        with self._without_caller_cuda_mask():
+            return self.benchmarker.benchmark_reference(problem_file)
 
     def _verify_initial_kernel(
         self,
@@ -552,17 +878,20 @@ class OptimizationManager:
         test_code: list[str],
     ) -> bool:
         """Verify the initial kernel passes correctness before optimization."""
-        return self.verifier.verify(initial_kernel, problem_file, test_code)
+        with self._without_caller_cuda_mask():
+            return self.verifier.verify(initial_kernel, problem_file, test_code)
 
     def _benchmark_initial_kernel(
         self, initial_kernel: str, problem_file: Path
     ) -> float:
         """Benchmark the initial kernel before optimization begins."""
-        return self.benchmarker.benchmark_kernel(initial_kernel, problem_file)
+        with self._without_caller_cuda_mask():
+            return self.benchmarker.benchmark_kernel(initial_kernel, problem_file)
 
     def _benchmark_pytorch_compile(self, problem_file: Path) -> float:
         """Benchmark the compiler-optimized reference."""
-        return self.benchmarker.benchmark_reference_compiled(problem_file)
+        with self._without_caller_cuda_mask():
+            return self.benchmarker.benchmark_reference_compiled(problem_file)
 
     def _run_workers(
         self,
@@ -631,9 +960,20 @@ class OptimizationManager:
         """
         if self._mgr_profiler is None or self._mgr_roofline is None:
             return
+        # The profiled process inherits this environment. Hide the caller's
+        # CUDA mask for the profile, then restore it.
+        with self._without_caller_cuda_mask():
+            self._populate_baseline_cache_uncached(candidates, problem_file, round_num)
 
+    def _populate_baseline_cache_uncached(
+        self,
+        candidates: list[dict[str, Any]],
+        problem_file: Path,
+        round_num: int,
+    ) -> None:
         from triton_kernel_agent.opt_worker_component.orchestrator.optimization_orchestrator import (
             _get_triton_kernel_metrics,
+            _sol_log_clause,
         )
 
         baseline_dir = self.log_dir / "baseline_profiles"
@@ -647,6 +987,22 @@ class OptimizationManager:
             pid = parent.program_id
             if pid not in self._baseline_profile_cache and pid not in unseen:
                 unseen[pid] = parent.kernel_code
+
+        if not unseen:
+            return
+
+        from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
+            with_peak_specs,
+        )
+
+        rocm_baseline = self._hide_caller_cuda_mask or (
+            self.worker_kwargs.get("target_platform") == "rocm"
+        )
+        # Outside the per-parent try: an unknown GPU stops the run instead of
+        # being logged once per parent.
+        specs = _specs_for_baseline(
+            self.worker_kwargs.get("gpu_name"), rocm=rocm_baseline
+        )
 
         for pid, kernel_code in unseen.items():
             try:
@@ -668,20 +1024,26 @@ class OptimizationManager:
 
                 ncu_metrics = profiler_results.metrics
                 flat_metrics = _get_triton_kernel_metrics(ncu_metrics)
+                flat_metrics = with_peak_specs(flat_metrics, specs)
                 roofline_result = self._mgr_roofline.analyze(ncu_metrics=flat_metrics)
 
                 self._baseline_profile_cache[pid] = {
                     "efficiency_pct": roofline_result.efficiency_pct,
                     "compute_sol_pct": roofline_result.compute_sol_pct,
+                    "compute_sol_measured": getattr(
+                        roofline_result, "compute_sol_measured", True
+                    ),
                     "memory_sol_pct": roofline_result.memory_sol_pct,
+                    "memory_sol_measured": getattr(
+                        roofline_result, "memory_sol_measured", True
+                    ),
                     "bottleneck": roofline_result.bottleneck,
                     "roofline_result": roofline_result,
                     "ncu_metrics": ncu_metrics,
                 }
                 self.logger.info(
                     f"Baseline profiled for parent {pid}: "
-                    f"{roofline_result.bottleneck}-bound, "
-                    f"{roofline_result.efficiency_pct:.1f}% SOL"
+                    f"{_sol_log_clause(roofline_result)}"
                 )
             except Exception as e:
                 self._baseline_profile_cache[pid] = None
