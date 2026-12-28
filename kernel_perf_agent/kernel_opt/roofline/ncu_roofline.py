@@ -26,6 +26,8 @@ Updated in January 2026
 """
 
 import logging
+import math
+import numbers
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -39,8 +41,38 @@ NCU_ROOFLINE_METRICS = [
     "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",  # Memory SOL
     "sm__throughput.avg.pct_of_peak_sustained_elapsed",  # Compute SOL
     # Tensor core detection
-    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active",
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed",
 ]
+
+_COMPUTE_SOL_KEY = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
+_MEMORY_SOL_KEY = "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"
+_TENSOR_CORE_METRIC_KEY = (
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"
+)
+_LEGACY_TENSOR_CORE_METRIC_KEY = (
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"
+)
+
+
+def _extract_finite_float(ncu_metrics: dict[str, Any], key: str) -> float | None:
+    """Extract a finite float value for ``key`` from ``ncu_metrics``.
+
+    Returns ``None`` if ``key`` is absent or its value is ``None``, a ``bool``,
+    not a real number (e.g., strings, complex numbers, containers), or non-finite
+    (``NaN`` or ``±inf``).
+    """
+    value = ncu_metrics.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, numbers.Real):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(result):
+        return None
+    return result
 
 
 @dataclass
@@ -101,9 +133,13 @@ class RooflineAnalyzer:
 
     def _is_using_tensor_cores(self, ncu_metrics: dict[str, Any]) -> bool:
         """Detect tensor core usage from NCU metrics."""
-        tc_cycles = ncu_metrics.get(
-            "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active", 0
-        )
+        tc_cycles = _extract_finite_float(ncu_metrics, _TENSOR_CORE_METRIC_KEY)
+        if tc_cycles is None:
+            tc_cycles = _extract_finite_float(
+                ncu_metrics, _LEGACY_TENSOR_CORE_METRIC_KEY
+            )
+        if tc_cycles is None:
+            return False
         return tc_cycles > self.config.tensor_core_threshold
 
     def _classify_bottleneck(self, compute_sol: float, memory_sol: float) -> str:
@@ -140,22 +176,31 @@ class RooflineAnalyzer:
         """
         warnings: list[str] = []
 
-        # Extract SOL metrics with missing-key detection
-        compute_key = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
-        memory_key = "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"
+        # Extract SOL metrics with missing/invalid-value detection
+        compute_sol = _extract_finite_float(ncu_metrics, _COMPUTE_SOL_KEY)
+        memory_sol = _extract_finite_float(ncu_metrics, _MEMORY_SOL_KEY)
 
-        compute_missing = compute_key not in ncu_metrics
-        memory_missing = memory_key not in ncu_metrics
+        if compute_sol is None:
+            if _COMPUTE_SOL_KEY not in ncu_metrics:
+                self.logger.warning("Compute SOL metric missing from NCU data")
+                warnings.append("Compute SOL metric missing")
+            else:
+                self.logger.warning(
+                    "Compute SOL metric invalid or non-finite in NCU data"
+                )
+                warnings.append("Compute SOL metric invalid or non-finite")
+        if memory_sol is None:
+            if _MEMORY_SOL_KEY not in ncu_metrics:
+                self.logger.warning("Memory SOL metric missing from NCU data")
+                warnings.append("Memory SOL metric missing")
+            else:
+                self.logger.warning(
+                    "Memory SOL metric invalid or non-finite in NCU data"
+                )
+                warnings.append("Memory SOL metric invalid or non-finite")
 
-        if compute_missing:
-            self.logger.warning("Compute SOL metric missing from NCU data")
-            warnings.append("Compute SOL metric missing")
-        if memory_missing:
-            self.logger.warning("Memory SOL metric missing from NCU data")
-            warnings.append("Memory SOL metric missing")
-
-        # Fail only if both keys are absent
-        if compute_missing and memory_missing:
+        # Fail only if both metrics are missing or invalid
+        if compute_sol is None and memory_sol is None:
             return RooflineResult(
                 compute_sol_pct=0,
                 memory_sol_pct=0,
@@ -167,24 +212,24 @@ class RooflineAnalyzer:
                 warnings=["Analysis failed - no SOL metrics in NCU data"],
             )
 
-        compute_sol = ncu_metrics.get(compute_key, 0)
-        memory_sol = ncu_metrics.get(memory_key, 0)
+        compute_val = compute_sol if compute_sol is not None else 0.0
+        memory_val = memory_sol if memory_sol is not None else 0.0
 
         # Primary efficiency: use max of compute/memory
-        efficiency = max(compute_sol, memory_sol)
+        efficiency = max(compute_val, memory_val)
 
         # Tensor core detection
         uses_tc = self._is_using_tensor_cores(ncu_metrics)
 
         # Classify bottleneck
-        bottleneck = self._classify_bottleneck(compute_sol, memory_sol)
+        bottleneck = self._classify_bottleneck(compute_val, memory_val)
 
         # Check if at roofline
         at_roofline = efficiency >= self.config.threshold_pct
 
         return RooflineResult(
-            compute_sol_pct=compute_sol,
-            memory_sol_pct=memory_sol,
+            compute_sol_pct=compute_val,
+            memory_sol_pct=memory_val,
             efficiency_pct=efficiency,
             at_roofline=at_roofline,
             headroom_pct=max(0, 100 - efficiency),
