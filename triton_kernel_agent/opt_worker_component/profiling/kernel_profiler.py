@@ -26,6 +26,7 @@ from typing import Any, Dict
 
 import pandas as pd
 from kernel_perf_agent.kernel_opt.profiler.ncu_profiler import (
+    MetricSelectionPolicy,
     load_ncu_metrics,
     metrics_to_prompt,
     profile_triton_kernel,
@@ -242,7 +243,9 @@ class KernelProfiler:
                 )
 
                 # Load and parse metrics
-                metrics_df = load_ncu_metrics(csv_path, select="last")
+                metrics_df = load_ncu_metrics(
+                    csv_path, select=MetricSelectionPolicy.LAST
+                )
                 metrics = json.loads(metrics_to_prompt(metrics_df))
 
                 # Build ProfilerResults

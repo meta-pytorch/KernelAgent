@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -255,9 +256,47 @@ def profile_triton_kernel(
         raise RuntimeError(f"NCU profiling failed: {e}")
 
 
+def _parse_cycle_value(value: Any) -> Optional[Decimal]:
+    """Parse a single cycle-count cell into a non-NaN Decimal for exact ranking."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return Decimal(int(value))
+    if isinstance(value, (int, np.integer)):
+        return Decimal(int(value))
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        return None if math.isnan(f) else Decimal.from_float(f)
+    if isinstance(value, Decimal):
+        return None if value.is_nan() else value
+    if isinstance(value, str):
+        text = value.replace(",", "").strip()
+        if not text or "_" in text:
+            return None
+        try:
+            parsed = Decimal(text)
+        except InvalidOperation:
+            return None
+        return None if parsed.is_nan() else parsed
+    return None
+
+
+def _normalize_selection_policy(
+    policy: Union[MetricSelectionPolicy, str],
+) -> Union[MetricSelectionPolicy, str]:
+    """Normalize string policy names to MetricSelectionPolicy when recognized."""
+    if isinstance(policy, str):
+        try:
+            return MetricSelectionPolicy(policy.strip().lower())
+        except ValueError:
+            return policy
+    return policy
+
+
 def _apply_selection_policy(
     df: pd.DataFrame,
-    policy: MetricSelectionPolicy,
+    policy: Union[MetricSelectionPolicy, str],
+    _rank_cycles: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """
     Apply selection policy to choose a single row from a DataFrame.
@@ -271,14 +310,30 @@ def _apply_selection_policy(
     """
     if len(df) <= 1:
         return df
+    policy = _normalize_selection_policy(policy)
     if policy == MetricSelectionPolicy.FIRST:
         return df.iloc[[0]]
     elif policy == MetricSelectionPolicy.LAST:
         return df.iloc[[-1]]
     elif policy == MetricSelectionPolicy.MAX_CYCLES:
         if "sm__cycles_active.avg" in df.columns:
-            return df.sort_values("sm__cycles_active.avg", ascending=False).head(1)
-        # Fallback to last if cycles column not available
+            rank_col = (
+                _rank_cycles
+                if _rank_cycles is not None and len(_rank_cycles) == len(df)
+                else df["sm__cycles_active.avg"]
+            )
+            best_pos: Optional[int] = None
+            best_val: Optional[Decimal] = None
+            for pos, raw_val in enumerate(rank_col):
+                parsed = _parse_cycle_value(raw_val)
+                if parsed is None:
+                    continue
+                if best_val is None or parsed > best_val:
+                    best_val = parsed
+                    best_pos = pos
+            if best_pos is not None:
+                return df.iloc[[best_pos]]
+        # Fallback to last if cycles column is unavailable or has no valid numeric values
         return df.iloc[[-1]]
     else:
         # Fallback to last for unknown policies
@@ -288,8 +343,9 @@ def _apply_selection_policy(
 def _filter_by_kernel_names(
     df: pd.DataFrame,
     name_list: Sequence[str],
-    policy: MetricSelectionPolicy,
+    policy: Union[MetricSelectionPolicy, str],
     keep_cols: List[str],
+    _rank_cycles: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """
     Filter DataFrame by kernel names with substring matching.
@@ -306,13 +362,13 @@ def _filter_by_kernel_names(
     results = []
     for name in name_list:
         # Use contains match instead of exact equality (for Triton's long kernel names)
-        matched = df[
-            df["Kernel Name"].astype(str).str.contains(name, regex=False, na=False)
-        ]
+        mask = df["Kernel Name"].astype(str).str.contains(name, regex=False, na=False)
+        matched = df[mask]
         if matched.empty:
             continue
 
-        row = _apply_selection_policy(matched, policy)
+        matched_cycles = _rank_cycles[mask] if _rank_cycles is not None else None
+        row = _apply_selection_policy(matched, policy, _rank_cycles=matched_cycles)
         results.append(row)
 
     if results:
@@ -327,7 +383,7 @@ def load_ncu_metrics(
     extra_keep: Optional[Sequence[str]] = ("Kernel Name",),
     coerce_numeric: bool = True,
     name_list: Optional[Sequence[str]] = None,
-    select: MetricSelectionPolicy = MetricSelectionPolicy.LAST,
+    select: Union[MetricSelectionPolicy, str] = MetricSelectionPolicy.LAST,
 ) -> pd.DataFrame:
     """
     Load and parse NCU metrics from CSV file.
@@ -376,6 +432,7 @@ def load_ncu_metrics(
     sub = df[keep_cols].copy()
 
     # Drop the units row (first row often contains units like "%", "inst", etc.)
+    dropped_units = False
     if len(sub) > 0:
         # ``.str.lower()`` propagates NaN/pd.NA cells back to float NaN, which
         # would crash the ``tok in x`` substring check below.  ``fillna("")``
@@ -384,6 +441,28 @@ def load_ncu_metrics(
         unit_tokens = ("%", "inst", "cycle", "block", "register", "register/thread")
         if first_row_str.apply(lambda x: any(tok in x for tok in unit_tokens)).any():
             sub = sub.iloc[1:].reset_index(drop=True)
+            dropped_units = True
+
+    # Preserve pre-inference raw cycle tokens for MAX_CYCLES ranking so large
+    # integers (>2^53) are not rounded to float64 when a sibling row is "n/a".
+    raw_cycles: Optional[pd.Series] = None
+    if (
+        _normalize_selection_policy(select) == MetricSelectionPolicy.MAX_CYCLES
+        and "sm__cycles_active.avg" in sub.columns
+    ):
+        raw_cycles = pd.read_csv(
+            csv_path,
+            skiprows=skiprows,
+            usecols=["sm__cycles_active.avg"],
+            dtype=str,
+            keep_default_na=False,
+        )["sm__cycles_active.avg"]
+        if dropped_units:
+            raw_cycles = raw_cycles.iloc[1:].reset_index(drop=True)
+        else:
+            raw_cycles = raw_cycles.reset_index(drop=True)
+        if coerce_numeric:
+            raw_cycles = raw_cycles.str.replace("%", "", regex=False)
 
     # Coerce metrics to numeric
     if coerce_numeric:
@@ -395,9 +474,11 @@ def load_ncu_metrics(
         )
 
     return (
-        _filter_by_kernel_names(sub, name_list, select, keep_cols)
+        _filter_by_kernel_names(
+            sub, name_list, select, keep_cols, _rank_cycles=raw_cycles
+        )
         if name_list
-        else _apply_selection_policy(sub, select)
+        else _apply_selection_policy(sub, select, _rank_cycles=raw_cycles)
     )
 
 
